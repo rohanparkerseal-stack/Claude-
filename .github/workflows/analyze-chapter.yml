@@ -1,0 +1,106 @@
+name: Analyze Chapter
+
+on:
+  push:
+    branches:
+      - "**"
+    paths:
+      - "chapters/**.md"
+      - "chapters/**.txt"
+  workflow_dispatch:
+    inputs:
+      chapter:
+        description: "Specific chapter file to (re)analyze, e.g. chapters/chapter-03.md. Leave blank to analyze all chapters changed in the last push."
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: analyze-chapter-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Determine changed chapters
+        id: changed
+        run: |
+          if [ -n "${{ github.event.inputs.chapter }}" ]; then
+            echo "files=${{ github.event.inputs.chapter }}" >> "$GITHUB_OUTPUT"
+          else
+            FILES=$(git diff --name-only HEAD~1 HEAD -- 'chapters/*.md' 'chapters/*.txt' | tr '\n' ' ')
+            if [ -z "$FILES" ]; then
+              FILES=$(git show --name-only --pretty=format: HEAD -- 'chapters/*.md' 'chapters/*.txt' | tr '\n' ' ')
+            fi
+            echo "files=$FILES" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Skip if nothing changed
+        if: steps.changed.outputs.files == ''
+        run: echo "No chapter files changed, skipping." && exit 0
+
+      - name: Run Claude chapter analysis
+        if: steps.changed.outputs.files != ''
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          allowed_tools: "Read,Write,Edit,Glob,Grep,Bash(git add:*),Bash(git commit:*),Bash(git config:*)"
+          prompt: |
+            You are acting as a manuscript editor for a debut author preparing a novel for
+            submission to UK trade publishing houses (e.g. Penguin Random House UK, HarperCollins UK,
+            Bloomsbury, Faber & Faber, Pan Macmillan). The author pushed changes to these chapter
+            file(s): ${{ steps.changed.outputs.files }}
+
+            For EACH changed chapter file, do the following:
+
+            1. Read the chapter file in full.
+            2. Read `reports/manuscript-summary.md` if it exists, for continuity (characters,
+               plot threads, prior notes) — plus any earlier chapter reports in `reports/` you need
+               for context (e.g. previous and next chapter if present).
+            3. Write (overwrite) a report to `reports/<chapter-filename-without-extension>.md`
+               containing these sections:
+               - `## Strengths` — specific, evidence-based points. Quote short passages from the
+                 chapter to support each point.
+               - `## Weaknesses` — specific, evidence-based points, each with a concrete suggested
+                 fix. Quote short passages where relevant.
+               - `## UK Publishing House Assessment` — evaluate against what a UK literary agent or
+                 commissioning editor screens for: voice and style, pacing, characterisation, dialogue
+                 quality, opening-page hook (if this is chapter 1), show-vs-tell balance, genre/category
+                 fit and comparable UK titles, and any red flags that would cause a rejection from the
+                 slush pile.
+               - `## Verdict` — a submission-readiness rating (Not ready / Needs revision / Strong draft /
+                 Submission-ready) plus the top 1-3 fixes to prioritise before this chapter goes into a
+                 submission package.
+
+            After all changed chapters are processed, update `reports/manuscript-summary.md`
+            (create it if it doesn't exist) to reflect the FULL manuscript read so far:
+               - `## Chapters Covered` — list of chapter files analyzed to date.
+               - `## Plot & Arc Tracking` — running notes on plot threads and character arcs,
+                 noting any continuity issues across chapters.
+               - `## Structural & Pacing Assessment` — how pacing and structure hold up across
+                 the manuscript so far.
+               - `## Recurring Strengths` and `## Recurring Weaknesses` — patterns across
+                 multiple chapters, not one-off notes (those belong in the per-chapter reports).
+               - `## Collective UK Market Assessment` — likely category/imprint fit, comparable
+                 recently-published UK titles, and a frank verdict on how close the manuscript is
+                 to being submission-ready for UK agents/publishers, with the top priorities to
+                 address next.
+
+            Be direct and specific — avoid generic writing-craft platitudes. Every point must be
+            grounded in something actually present (or absent) in the text.
+
+            Finally, stage and commit the files you wrote in `reports/` with a commit message
+            summarizing which chapter(s) were analyzed, e.g.
+            `git add reports/ && git config user.name "claude-chapter-analyzer" && git config user.email "actions@users.noreply.github.com" && git commit -m "Analyze <chapter file(s)>"`.
+            Do not push — the workflow handles that.
+
+      - name: Push report commits
+        if: steps.changed.outputs.files != ''
+        run: git push origin HEAD:${{ github.ref_name }}
